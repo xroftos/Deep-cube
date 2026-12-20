@@ -40,6 +40,13 @@
  *     кубик шлёт HTTP GET на лампу — та запускает встроенный рассвет.
  *     IP лампы задаётся в настройках, проверка — /lamp/test.
  *     Сам код лампы в кубик не входит: кубик только отправляет команду.
+ *   - v3.6.1: JSON API дневника для somn — /api/diary?u=userN&event=SURVEY
+ *     (опросник, заполненный в приложении, попадает в дневник выбранного
+ *     пользователя) и имена пользователей u1..u4 в /api/status — приложение
+ *     показывает их в селекте «кто с этим телефоном» и пишет опросник под
+ *     этим именем. Раньше пользователь опросника из somn не передавался
+ *     вообще: дневник вёл себя так, будто заполняет тот, кто выбран на
+ *     странице /diary самого кубика.
  *
  * Библиотеки: только стандартный пакет esp8266 для Arduino IDE.
  */
@@ -71,7 +78,7 @@ struct Step { float hz; uint16_t minutes; };
 
 // ---------------- Пины ----------------
 const int COIL_PIN = 14;        // D5 на NodeMCU -> 100 Ом -> затвор IRLZ44N
-const char FW_VERSION[] = "3.6";  // видна в /api/status («fw») и на /settings
+const char FW_VERSION[] = "3.6.1";  // видна в /api/status («fw») и на /settings
 
 // ---------------- Конфигурация ----------------
 struct Config {
@@ -1017,6 +1024,12 @@ void handleApiStatus() {
   s += ",\"wake_win\":" + String(progIdx == 0 && nightPlanActive ? nightWinMin : cfg.wakeWin);
   s += ",\"blind\":" + String(cfg.blind ? 1 : 0);
   s += ",\"lamp\":\"" + String(cfg.lampIP) + "\"";
+  // v3.6.1: имена пользователей дневника — somn показывает их в селекте
+  // «кто с этим телефоном» и пишет опросник через /api/diary под своим.
+  s += ",\"u1\":\"" + String(cfg.user1) + "\"";
+  s += ",\"u2\":\"" + String(cfg.user2) + "\"";
+  s += ",\"u3\":\"" + String(cfg.user3) + "\"";
+  s += ",\"u4\":\"" + String(cfg.user4) + "\"";
   s += ",\"blind_night\":" + String(blindNow ? 1 : 0);
   s += ",\"silent\":" + String(blindNow ? -1 : (fieldSilent ? 1 : 0));
   s += ",\"time\":\"" + (timeValid() ? nowHM() : String("--:--")) + "\"";
@@ -1170,6 +1183,56 @@ void handleApiTestStop() {
   apiHeaders();
   testStop();
   server.send(200, "application/json; charset=utf-8", "{\"ok\":1}");
+}
+
+// RE-08 (20.12.2026): JSON API дневника для somn — телефон пишет опросник
+// (и отбой) от имени выбранного в приложении пользователя. Так четыре
+// пользователя могут по-очереди пользоваться кубом, а записи из somn
+// попадают в дневник каждому под своим именем, а не под тем, что выбрано
+// в веб-интерфейсе на кубе.
+//   GET /api/diary?u=user1..4&event=SURVEY&qs=1..5&qw=1..5&dr=да|нет&nt=...
+//   GET /api/diary?u=user1..4&event=BED&t=HH:MM&qm=1..5
+// Формат строк тот же, что у /logbed и /logmorning; повторная запись за
+// тот же день того же события обновляет строку (upsertDiaryRow).
+void handleApiDiary() {
+  apiHeaders();
+  String uTok = server.arg("u");
+  if (uTok != "user1" && uTok != "user2" && uTok != "user3" && uTok != "user4") {
+    server.send(400, "application/json; charset=utf-8", "{\"ok\":0,\"err\":\"need u=user1..user4\"}");
+    return;
+  }
+  String event = server.arg("event");
+  event.toUpperCase();
+  if (event != "SURVEY" && event != "BED") {
+    server.send(400, "application/json; charset=utf-8", "{\"ok\":0,\"err\":\"need event=SURVEY|BED\"}");
+    return;
+  }
+  const char* user = userTok(userIndex(uTok));
+  time_t tt = time(nullptr);
+  struct tm tv; localtime_r(&tt, &tv);
+  char date[16], hm[8];
+  strftime(date, sizeof(date), "%Y-%m-%d", &tv);
+  strftime(hm,   sizeof(hm),   "%H:%M",   &tv);
+  String row;
+  if (event == "SURVEY") {
+    int qs = constrain(server.arg("qs").toInt(), 1, 5);
+    int qw = constrain(server.arg("qw").toInt(), 1, 5);
+    String dr = sanitize(server.arg("dr"));
+    String nt = sanitize(server.arg("nt"));
+    row = String(date) + "," + hm + "," + user + ",SURVEY,," +
+          String(qs) + "," + String(qw) + ",0," + dr + "," + nt + ",-1";
+  } else {
+    String t = server.arg("t");
+    if (t.length() < 4) t = nowHM();
+    int qm = server.arg("qm").toInt();
+    if (qm < 1 || qm > 5) qm = 3;
+    row = String(date) + "," + hm + "," + user + ",BED," + t + ",0,0," +
+          String(qm) + ",,,-1";
+  }
+  bool existed = upsertDiaryRow(user, event.c_str(), row);
+  server.send(200, "application/json; charset=utf-8",
+              String("{\"ok\":1,\"updated\":") + (existed ? 1 : 0) +
+              ",\"user\":\"" + user + "\"}");
 }
 
 void handleSettings() {
@@ -1494,6 +1557,7 @@ void setup() {
   server.on("/api/stop", handleApiStop);
   server.on("/api/beat", handleApiBeat);
   server.on("/api/alarm", handleApiAlarm);
+  server.on("/api/diary", handleApiDiary);
   server.on("/api/test/start", handleApiTestStart);
   server.on("/api/test/stop", handleApiTestStop);
   server.on("/update", HTTP_GET, handleOtaPage);
